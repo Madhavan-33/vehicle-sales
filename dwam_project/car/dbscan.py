@@ -1,0 +1,171 @@
+
+
+import os
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+from sklearn.preprocessing import StandardScaler
+from sklearn.neighbors import NearestNeighbors
+from sklearn.cluster import DBSCAN
+from sklearn.decomposition import PCA
+from sklearn.metrics import silhouette_score
+import warnings
+
+# Suppress warnings
+warnings.filterwarnings("ignore", category=RuntimeWarning)
+warnings.filterwarnings("ignore", category=UserWarning)
+
+# -------------------------------
+# FILE PATHS
+# -------------------------------
+file_path = "car-2.xlsx"        # Your file name
+save_dir = "dbscan_output"      # Folder to save results
+
+# Check files and folder
+if not os.path.exists(file_path):
+    raise FileNotFoundError(f"❌ File not found: {file_path}")
+
+if not os.path.exists(save_dir):
+    os.makedirs(save_dir)
+
+# -------------------------------
+# STEP 1: LOAD DATA
+# -------------------------------
+xls = pd.ExcelFile(file_path, engine="openpyxl")
+df = pd.concat([xls.parse(sheet) for sheet in xls.sheet_names], ignore_index=True)
+print(f"✅ File loaded: {file_path} — Shape: {df.shape}")
+
+# -------------------------------
+# STEP 2: CLEAN + DETECT NUMERIC
+# -------------------------------
+numeric_candidates = {}
+
+for col in df.columns:
+    cleaned = (
+        df[col].astype(str)
+        .str.replace(",", "", regex=True)
+        .str.replace("₹", "", regex=True)
+        .str.replace("%", "", regex=True)
+        .str.replace("[^0-9.\-]", "", regex=True)
+    )
+    numeric = pd.to_numeric(cleaned, errors="coerce")
+    numeric_candidates[str(col)] = float(numeric.notna().mean())
+
+usable_cols = [col for col, ratio in numeric_candidates.items() if ratio >= 0.3]
+
+if not usable_cols:
+    raise ValueError("❌ No usable numeric columns found for clustering.")
+
+df_numeric = df[usable_cols].copy()
+
+for col in df_numeric.columns:
+    df_numeric[col] = (
+        df_numeric[col]
+        .astype(str)
+        .str.replace(",", "", regex=True)
+        .str.replace("₹", "", regex=True)
+        .str.replace("%", "", regex=True)
+        .str.replace("[^0-9.\-]", "", regex=True)
+    )
+    df_numeric[col] = pd.to_numeric(df_numeric[col], errors="coerce")
+
+df_numeric = df_numeric.dropna()
+print(f"✅ Clean numeric data shape: {df_numeric.shape}")
+
+# -------------------------------
+# STEP 3: SCALE + CLIP OUTLIERS
+# -------------------------------
+scaler = StandardScaler()
+X = scaler.fit_transform(df_numeric.values)
+
+# Clip extreme values to avoid overflow in PCA
+X = np.clip(X, -10, 10)
+
+# Replace any inf/nan with 0
+X = np.nan_to_num(X)
+
+# -------------------------------
+# STEP 4: FIND OPTIMAL EPS
+# -------------------------------
+k = 5
+nbrs = NearestNeighbors(n_neighbors=k).fit(X)
+distances, _ = nbrs.kneighbors(X)
+distances = np.sort(distances[:, -1])
+
+eps_suggestion = float(np.percentile(distances, 90))
+if eps_suggestion <= 0:
+    eps_suggestion = 0.1
+
+plt.figure(figsize=(8, 4))
+plt.plot(distances, color="blue")
+plt.axhline(y=eps_suggestion, color="red", linestyle="--", label=f"Suggested eps = {eps_suggestion:.3f}")
+plt.title("K-Distance Plot (Estimate eps)", fontsize=12, weight="bold")
+plt.xlabel("Points (sorted)")
+plt.ylabel("Distance to 5th neighbor")
+plt.legend()
+plt.grid(True)
+plt.show()
+
+# -------------------------------
+# STEP 5: DBSCAN TUNING
+# -------------------------------
+eps_values = np.linspace(eps_suggestion * 0.5, eps_suggestion * 1.5, 10)
+best_eps, best_score, best_labels = eps_suggestion, -1, None
+
+for eps in eps_values:
+    eps = max(eps, 0.1)
+    db = DBSCAN(eps=eps, min_samples=5).fit(X)
+    labels = db.labels_
+    n_clusters = len(set(labels)) - (1 if -1 in labels else 0)
+    if n_clusters >= 2:
+        try:
+            score = silhouette_score(X, labels)
+            if score > best_score:
+                best_score, best_eps, best_labels = score, eps, labels.copy()
+        except Exception:
+            continue
+
+if best_labels is None:
+    db = DBSCAN(eps=max(eps_suggestion, 0.1), min_samples=5).fit(X)
+    best_labels = db.labels_
+    best_eps = max(eps_suggestion, 0.1)
+
+df_numeric["Cluster"] = best_labels
+
+# -------------------------------
+# STEP 6: VISUALIZATION (PCA)
+# -------------------------------
+pca = PCA(n_components=2)
+pca_data = pca.fit_transform(X)
+
+plt.figure(figsize=(9, 7))
+unique_labels = np.unique(best_labels)
+colors = plt.colormaps.get_cmap("tab10")
+
+for label in unique_labels:
+    mask = best_labels == label
+    color = "red" if label == -1 else colors(int(label) % 10)
+    label_text = "Noise / Outliers" if label == -1 else f"Cluster {label}"
+    plt.scatter(pca_data[mask, 0], pca_data[mask, 1], color=color, s=70, edgecolors="k", label=label_text)
+
+plt.title("DBSCAN Clustering - Car Dataset (Stable PCA)", fontsize=14, weight="bold")
+plt.xlabel("Simplified X (PCA 1)")
+plt.ylabel("Simplified Y (PCA 2)")
+plt.legend()
+plt.grid(True)
+
+plot_path = os.path.join(save_dir, "car_dbscan_plot_fixed.png")
+plt.savefig(plot_path, dpi=300)
+plt.show()
+
+# -------------------------------
+# STEP 7: SUMMARY + SAVE RESULTS
+# -------------------------------
+output_path = os.path.join(save_dir, "car_dbscan_result_fixed.xlsx")
+df_numeric.to_excel(output_path, index=False)
+
+print(f"\n✅ Best eps used: {best_eps:.4f}")
+print(f"✅ Total clusters found: {len(set(best_labels)) - (1 if -1 in best_labels else 0)}")
+print(f"✅ Silhouette score: {best_score:.4f}")
+print(f"\n📁 Excel saved to: {output_path}")
+print(f"🖼️ Plot saved to: {plot_path}")
